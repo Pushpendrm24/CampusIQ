@@ -133,14 +133,14 @@ def _normalize_sql(value: str | None) -> str:
     value = re.sub(r"::\w+", "", value)
     # Convert ANY (ARRAY[...]) to IN (...): col = ANY (ARRAY['a','b']) -> col IN ('a','b')
     value = re.sub(
-        r"(\w+)\s*=\s*ANY\s*\(\s*ARRAY\s*\[\s*([^\]]*?)\s*\]\s*\)",
+        r'("?\w+"?)\s*=\s*ANY\s*\(\s*ARRAY\s*\[\s*([^\]]*?)\s*\]\s*\)',
         r"\1 IN (\2)",
         value,
         flags=re.IGNORECASE,
     )
     # Convert ANY ('{...}') to IN (...): col = ANY ('{a,b}') -> col IN (a,b)
     value = re.sub(
-        r"(\w+)\s*=\s*ANY\s*\(\s*'\{([^}]*)\}'\s*\)",
+        r'''("?\w+"?)\s*=\s*ANY\s*\(\s*'\{([^}]*)\}'\s*\)''',
         r"\1 IN (\2)",
         value,
         flags=re.IGNORECASE,

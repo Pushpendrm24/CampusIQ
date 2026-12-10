@@ -709,11 +709,30 @@ class TestNormalizeSql:
             == "semesterin(odd,even,summer)"
         )
 
+    def test_any_array_to_in_with_quoted_column(self):
+        # PostgreSQL may quote column names: "semester" = ANY (ARRAY[...])
+        assert (
+            _normalize_sql('"semester" = ANY (ARRAY[\'Odd\',\'Even\',\'Summer\'])')
+            == "semesterin(odd,even,summer)"
+        )
+
+    def test_any_array_to_in_with_quoted_column_and_type_casts(self):
+        assert (
+            _normalize_sql('"semester" = ANY (ARRAY[\'Odd\'::text,\'Even\'::text,\'Summer\'::text])')
+            == "semesterin(odd,even,summer)"
+        )
+
     def test_any_array_matches_in_clause(self):
         # SQLite model uses IN; PostgreSQL uses ANY(ARRAY[...]) — they normalize identically
         in_form = _normalize_sql("semester IN ('Odd','Even','Summer')")
         any_form = _normalize_sql("semester = ANY (ARRAY['Odd','Even','Summer'])")
         assert in_form == any_form
+
+    def test_quoted_column_matches_unquoted(self):
+        # Quoted and unquoted column names normalize identically
+        quoted = _normalize_sql('"semester" = ANY (ARRAY[\'Odd\',\'Even\',\'Summer\'])')
+        unquoted = _normalize_sql("semester = ANY (ARRAY['Odd','Even','Summer'])")
+        assert quoted == unquoted
 
     def test_different_constraints_not_equal(self):
         # Genuinely different constraints must not normalize identically
