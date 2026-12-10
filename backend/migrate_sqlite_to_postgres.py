@@ -122,15 +122,29 @@ def _normalize_sql(value: str | None) -> str:
     """Normalize SQL text for cross-dialect comparison.
 
     Handles PostgreSQL-specific representations that SQLite does not produce:
-    type casts (::text, ::varchar), redundant outer parentheses, and
-    differing quote styles. Lowercases, strips quotes, and removes all
-    whitespace so semantically identical constraints compare equal.
+    type casts (::text, ::varchar), redundant outer parentheses, ANY(ARRAY[...])
+    expressions, and differing quote styles. Lowercases, strips quotes, and removes
+    all whitespace so semantically identical constraints compare equal.
     """
     import re
 
     value = value or ""
     # Remove PostgreSQL type casts: ::text, ::varchar, ::integer, etc.
     value = re.sub(r"::\w+", "", value)
+    # Convert ANY (ARRAY[...]) to IN (...): col = ANY (ARRAY['a','b']) -> col IN ('a','b')
+    value = re.sub(
+        r"(\w+)\s*=\s*ANY\s*\(\s*ARRAY\s*\[\s*([^\]]*?)\s*\]\s*\)",
+        r"\1 IN (\2)",
+        value,
+        flags=re.IGNORECASE,
+    )
+    # Convert ANY ('{...}') to IN (...): col = ANY ('{a,b}') -> col IN (a,b)
+    value = re.sub(
+        r"(\w+)\s*=\s*ANY\s*\(\s*'\{([^}]*)\}'\s*\)",
+        r"\1 IN (\2)",
+        value,
+        flags=re.IGNORECASE,
+    )
     # Remove redundant outer parentheses: ((x = 'y')) -> x = 'y'
     value = value.strip()
     while value.startswith("(") and value.endswith(")"):
@@ -149,7 +163,7 @@ def _normalize_sql(value: str | None) -> str:
         else:
             break
     # Lowercase, remove quotes, remove all whitespace.
-    return "".join(value.lower().replace('"', "").split())
+    return "".join(value.lower().replace('"', "").replace("'", "").split())
 
 
 def _expected_index_sets(table) -> set[tuple[tuple[str, ...], bool]]:
