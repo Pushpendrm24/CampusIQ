@@ -131,21 +131,32 @@ def _normalize_sql(value: str | None) -> str:
     value = value or ""
     # Remove PostgreSQL type casts: ::text, ::varchar, ::integer, etc.
     value = re.sub(r"::\w+", "", value)
-    # Convert ANY (ARRAY[...]) to IN (...): col = ANY (ARRAY['a','b']) -> col IN ('a','b')
-    value = re.sub(
-        r'("?\w+"?)\s*=\s*ANY\s*\(\s*ARRAY\s*\[\s*([^\]]*?)\s*\]\s*\)',
-        r"\1 IN (\2)",
+    # Try to extract column name and values from CHECK constraint:
+    #   col = ANY (ARRAY['a','b'])  or  col IN ('a','b')
+    # Handles quoted column names and optional surrounding parentheses.
+    m = re.search(
+        r'("?\w+"?)\s*(?:=\s*ANY\s*\(\s*ARRAY\s*\[|IN\s*\()\s*([^\]\)]*)\s*\]?\s*\)',
         value,
         flags=re.IGNORECASE,
     )
-    # Convert ANY ('{...}') to IN (...): col = ANY ('{a,b}') -> col IN (a,b)
-    value = re.sub(
-        r'''("?\w+"?)\s*=\s*ANY\s*\(\s*'\{([^}]*)\}'\s*\)''',
-        r"\1 IN (\2)",
+    if m:
+        col = m.group(1).lower().replace('"', '')
+        values_str = m.group(2)
+        vals = re.findall(r"'([^']*)'", values_str)
+        if vals:
+            return f"{col}in({','.join(v.lower() for v in vals)})"
+    # Convert ANY ('{...}') to IN (...): col = ANY ('{a,b,c}') -> col IN (a,b,c)
+    m = re.search(
+        r'("?\w+"?)\s*=\s*ANY\s*\(\s*\'\{([^}]*)\}\'\s*\)',
         value,
         flags=re.IGNORECASE,
     )
-    # Remove redundant outer parentheses: ((x = 'y')) -> x = 'y'
+    if m:
+        col = m.group(1).lower().replace('"', '')
+        vals = [v.strip() for v in m.group(2).split(",") if v.strip()]
+        if vals:
+            return f"{col}in({','.join(v.lower() for v in vals)})"
+    # Fallback: normalize as-is
     value = value.strip()
     while value.startswith("(") and value.endswith(")"):
         depth = 0
