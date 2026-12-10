@@ -119,7 +119,59 @@ def _sqlite_affinity(declaration: str | None) -> str:
 
 
 def _normalize_sql(value: str | None) -> str:
-    return "".join((value or "").lower().replace('"', "").split())
+    """Normalize SQL text for cross-dialect comparison.
+
+    Handles PostgreSQL-specific representations that SQLite does not produce:
+    type casts (::text, ::varchar), redundant outer parentheses, and
+    differing quote styles. Lowercases, strips quotes, and removes all
+    whitespace so semantically identical constraints compare equal.
+    """
+    import re
+
+    value = value or ""
+    # Remove PostgreSQL type casts: ::text, ::varchar, ::integer, etc.
+    value = re.sub(r"::\w+", "", value)
+    # Remove redundant outer parentheses: ((x = 'y')) -> x = 'y'
+    value = value.strip()
+    while value.startswith("(") and value.endswith(")"):
+        depth = 0
+        balanced = True
+        for i, ch in enumerate(value):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(value) - 1:
+                    balanced = False
+                    break
+        if balanced and depth == 0:
+            value = value[1:-1].strip()
+        else:
+            break
+    # Lowercase, remove quotes, remove all whitespace.
+    return "".join(value.lower().replace('"', "").split())
+
+
+def _expected_index_sets(table) -> set[tuple[tuple[str, ...], bool]]:
+    """Build expected index column sets from the model.
+
+    Includes explicitly declared indexes plus implicit indexes that
+    PostgreSQL creates automatically for UniqueConstraint constraints.
+    Primary key indexes are not included here; they are checked separately
+    via the primary-key constraint comparison. PostgreSQL creates implicit
+    indexes for UniqueConstraint constraints that SQLAlchemy does not model
+    as explicit Index objects, so they must be included to avoid false
+    positives.
+    """
+    indexes: set[tuple[tuple[str, ...], bool]] = set()
+    # Explicitly declared indexes.
+    for index in table.indexes:
+        indexes.add((tuple(index.columns.keys()), bool(index.unique)))
+    # Unique constraints create implicit unique indexes.
+    for constraint in table.constraints:
+        if constraint.__class__.__name__ == "UniqueConstraint":
+            indexes.add((tuple(constraint.columns.keys()), True))
+    return indexes
 
 
 def _canonical(value: Any) -> Any:
@@ -440,16 +492,33 @@ def _target_schema_issues(connection) -> list[str]:
         }
         if expected_checks != actual_checks:
             issues.append(f"{name}: target check constraints differ from model")
-        expected_indexes = {
-            (tuple(index.columns.keys()), bool(index.unique))
-            for index in table.indexes
-        }
-        actual_indexes = {
-            (tuple(item.get("column_names") or ()), bool(item.get("unique")))
-            for item in inspector.get_indexes(name)
-        }
-        if expected_indexes != actual_indexes:
-            issues.append(f"{name}: target indexes differ from model")
+        if inspector.dialect.name == "postgresql":
+            # PostgreSQL creates implicit indexes for UniqueConstraint and
+            # PrimaryKey constraints. Use expected_index_sets (explicit +
+            # UniqueConstraint implicit) and check expected ⊆ actual; do not
+            # flag extra PostgreSQL-created indexes.
+            expected_indexes = _expected_index_sets(table)
+            actual_indexes = {
+                (tuple(item.get("column_names") or ()), bool(item.get("unique")))
+                for item in inspector.get_indexes(name)
+            }
+            if not expected_indexes <= actual_indexes:
+                missing = expected_indexes - actual_indexes
+                issues.append(
+                    f"{name}: target indexes differ from model; missing={sorted(missing)}"
+                )
+        else:
+            # SQLite and other dialects: compare explicit indexes only.
+            expected_indexes = {
+                (tuple(index.columns.keys()), bool(index.unique))
+                for index in table.indexes
+            }
+            actual_indexes = {
+                (tuple(item.get("column_names") or ()), bool(item.get("unique")))
+                for item in inspector.get_indexes(name)
+            }
+            if expected_indexes != actual_indexes:
+                issues.append(f"{name}: target indexes differ from model")
     return issues
 
 
@@ -685,9 +754,13 @@ def _run_migration_inner(
                 report["status"] = "passed; migration committed"
         except _RehearsalRollback:
             # Context manager has already rolled back the transaction.
-            # Drop any remaining tables (some dialects do not roll back DDL).
-            _drop_all_tables(target_engine)
+            # For SQLite, DDL is not transactional, so tables may remain after
+            # rollback. Check emptiness directly; if not empty, clean up with
+            # _drop_all_tables and re-check.
             report["rollback_verified"] = not bool(_check_target_empty(target_engine))
+            if not report["rollback_verified"]:
+                _drop_all_tables(target_engine)
+                report["rollback_verified"] = not bool(_check_target_empty(target_engine))
             if not report["rollback_verified"]:
                 raise RuntimeError("Target is not empty after rollback.")
             report["status"] = "passed; all rehearsal DDL and data rolled back"
@@ -696,6 +769,8 @@ def _run_migration_inner(
         # Best-effort cleanup: drop any partially created schema so the target
         # is left empty after a failed migration.
         _drop_all_tables(target_engine)
+        # Verify the target is empty after cleanup.
+        report["rollback_verified"] = not bool(_check_target_empty(target_engine))
     finally:
         report["completed_at"] = _utc_now().isoformat()
 

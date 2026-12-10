@@ -28,6 +28,8 @@ from backend.migrate_sqlite_to_postgres import (
     _check_target_empty,
     _copy_table_bounded,
     _counts,
+    _expected_index_sets,
+    _normalize_sql,
     _prepare_row_for_insert,
     _row_fingerprints,
     _safe_report_url,
@@ -657,3 +659,148 @@ class TestMainEntryPoint:
         monkeypatch.delenv("CAMPIQ_MIGRATION_DATABASE_URL", raising=False)
         from backend.migrate_sqlite_to_postgres import main
         assert main() == 2
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for schema-comparison false positives
+# ---------------------------------------------------------------------------
+
+class TestNormalizeSql:
+    """Tests for _normalize_sql handling PostgreSQL-specific representations."""
+
+    def test_plain_constraint(self):
+        assert _normalize_sql("role = 'USER'") == "role='user'"
+
+    def test_type_cast_stripped(self):
+        # PostgreSQL stores ::text casts; SQLite does not.
+        assert _normalize_sql("role = 'USER'::text") == "role='user'"
+
+    def test_extra_parentheses_stripped(self):
+        # PostgreSQL may wrap constraints in extra parens.
+        assert _normalize_sql("((role = 'USER'))") == "role='user'"
+
+    def test_cast_and_parentheses_combined(self):
+        assert _normalize_sql("((semester IN ('Odd','Even','Summer'))::text)") == "semesterin('odd','even','summer')"
+
+    def test_quotes_removed(self):
+        assert _normalize_sql('"role" = \'USER\'') == "role='user'"
+
+    def test_whitespace_removed(self):
+        assert _normalize_sql("role  =  'USER'") == "role='user'"
+
+    def test_none_and_empty(self):
+        assert _normalize_sql(None) == ""
+        assert _normalize_sql("") == ""
+
+
+class TestExpectedIndexSets:
+    """Tests for _expected_index_sets including implicit constraint indexes."""
+
+    def test_explicit_index_only(self):
+        table = Base.metadata.tables["course_offerings"]
+        sets = _expected_index_sets(table)
+        # course_offerings has an explicit index on academic_year and semester
+        assert (("academic_year",), False) in sets
+        assert (("semester",), False) in sets
+
+    def test_unique_constraint_creates_implicit_index(self):
+        table = Base.metadata.tables["courses"]
+        sets = _expected_index_sets(table)
+        # courses has UniqueConstraint("code", "is_demo")
+        assert (("code", "is_demo"), True) in sets
+
+    def test_primary_key_is_checked_separately(self):
+        """Primary key indexes are not in _expected_index_sets; they are
+        checked separately via get_pk_constraint."""
+        table = Base.metadata.tables["accounts"]
+        sets = _expected_index_sets(table)
+        # PK indexes are NOT included in _expected_index_sets
+        assert (("id",), True) not in sets
+        # But UniqueConstraint indexes ARE included
+        assert (("email",), True) in sets
+        assert (("is_verified",), False) in sets
+
+    def test_user_preferences_has_no_indexes(self):
+        """user_preferences has no explicit indexes or UniqueConstraints."""
+        table = Base.metadata.tables["user_preferences"]
+        sets = _expected_index_sets(table)
+        assert sets == set()
+
+    def test_user_settings_has_no_indexes(self):
+        """user_settings has no explicit indexes or UniqueConstraints."""
+        table = Base.metadata.tables["user_settings"]
+        sets = _expected_index_sets(table)
+        assert sets == set()
+
+
+class TestSchemaComparisonNoFalsePositives:
+    """Tests that schema comparison does not flag PostgreSQL implicit indexes
+    or check constraint normalization differences."""
+
+    def test_source_schema_with_unique_constraints(self, source_url, temp_dir):
+        """SQLite source with UniqueConstraints should not produce false
+        positive index differences."""
+        _create_source_db(source_url, populate=False)
+        engine = create_engine(source_url, connect_args={"check_same_thread": False})
+        try:
+            issues = _schema_issues(engine)
+            assert issues == [], f"Unexpected schema issues: {issues}"
+        finally:
+            engine.dispose()
+
+    def test_target_schema_with_unique_constraints(self, source_url, target_url):
+        """Migrate source to target, then check target schema has no false
+        positive index or check constraint differences."""
+        _create_source_db(source_url, populate=True)
+        report = run_migration(source_url, target_url, mode="production", confirm=True)
+        assert report["status"] == "passed; migration committed", report.get("error")
+        assert report["target_schema_issues"] == [], (
+            f"Unexpected target schema issues: {report['target_schema_issues']}"
+        )
+
+    def test_target_schema_check_constraints_match(self, source_url, target_url):
+        """Check constraints with type casts should normalize to match."""
+        _create_source_db(source_url, populate=True)
+        report = run_migration(source_url, target_url, mode="production", confirm=True)
+        assert report["status"] == "passed; migration committed", report.get("error")
+        # No check constraint differences should be reported
+        check_issues = [
+            i for i in report["target_schema_issues"] if "check constraints" in i
+        ]
+        assert check_issues == [], f"Unexpected check constraint issues: {check_issues}"
+
+
+class TestRollbackVerification:
+    """Tests that rollback_verified is correctly reported."""
+
+    def test_rehearsal_rollback_verified_true(self, source_url, target_url):
+        """Rehearsal mode should report rollback_verified=True after
+        confirming the target is empty."""
+        _create_source_db(source_url, populate=True)
+        report = run_migration(source_url, target_url, mode="rehearsal")
+        assert report["status"] == "passed; all rehearsal DDL and data rolled back"
+        assert report["rollback_verified"] is True
+
+    def test_failed_migration_rollback_verified(self, source_url, target_url):
+        """A failed migration should still report rollback_verified after
+        cleanup."""
+        _create_source_db(source_url, populate=True)
+        # Force a failure by making the target non-empty
+        _create_source_db(target_url, populate=True)
+        report = run_migration(source_url, target_url, mode="production", confirm=True)
+        assert report["status"] == "failed"
+        # After _drop_all_tables cleanup, target should be empty
+        assert report["rollback_verified"] is True
+
+    def test_target_empty_after_rehearsal(self, source_url, target_url):
+        """External verification that the target is empty after rehearsal."""
+        _create_source_db(source_url, populate=True)
+        report = run_migration(source_url, target_url, mode="rehearsal")
+        assert report["rollback_verified"] is True
+        # External check
+        tgt_engine = create_engine(target_url, connect_args={"check_same_thread": False})
+        try:
+            issues = _check_target_empty(tgt_engine)
+            assert issues == [], f"Target not empty after rehearsal: {issues}"
+        finally:
+            tgt_engine.dispose()
