@@ -669,24 +669,64 @@ class TestNormalizeSql:
     """Tests for _normalize_sql handling PostgreSQL-specific representations."""
 
     def test_plain_constraint(self):
-        assert _normalize_sql("role = 'USER'") == "role='user'"
+        assert _normalize_sql("role = 'USER'") == "role=user"
 
     def test_type_cast_stripped(self):
         # PostgreSQL stores ::text casts; SQLite does not.
-        assert _normalize_sql("role = 'USER'::text") == "role='user'"
+        assert _normalize_sql("role = 'USER'::text") == "role=user"
 
     def test_extra_parentheses_stripped(self):
         # PostgreSQL may wrap constraints in extra parens.
-        assert _normalize_sql("((role = 'USER'))") == "role='user'"
+        assert _normalize_sql("((role = 'USER'))") == "role=user"
 
     def test_cast_and_parentheses_combined(self):
-        assert _normalize_sql("((semester IN ('Odd','Even','Summer'))::text)") == "semesterin('odd','even','summer')"
+        assert _normalize_sql("((semester IN ('Odd','Even','Summer'))::text)") == "semesterin(odd,even,summer)"
+
+    def test_any_array_to_in(self):
+        # PostgreSQL stores semester IN (...) as semester = ANY (ARRAY[...])
+        assert (
+            _normalize_sql("semester = ANY (ARRAY['Odd','Even','Summer'])")
+            == "semesterin(odd,even,summer)"
+        )
+
+    def test_any_array_to_in_with_type_casts(self):
+        # PostgreSQL may store array elements with ::text casts
+        assert (
+            _normalize_sql("semester = ANY (ARRAY['Odd'::text,'Even'::text,'Summer'::text])")
+            == "semesterin(odd,even,summer)"
+        )
+
+    def test_any_array_to_in_with_extra_spaces(self):
+        assert (
+            _normalize_sql("semester  =  ANY  (  ARRAY  [  'Odd' , 'Even' , 'Summer'  ]  )")
+            == "semesterin(odd,even,summer)"
+        )
+
+    def test_any_array_to_in_curly_braces(self):
+        # PostgreSQL array literal syntax: ANY ('{Odd,Even,Summer}')
+        assert (
+            _normalize_sql("semester = ANY ('{Odd,Even,Summer}')")
+            == "semesterin(odd,even,summer)"
+        )
+
+    def test_any_array_matches_in_clause(self):
+        # SQLite model uses IN; PostgreSQL uses ANY(ARRAY[...]) — they normalize identically
+        in_form = _normalize_sql("semester IN ('Odd','Even','Summer')")
+        any_form = _normalize_sql("semester = ANY (ARRAY['Odd','Even','Summer'])")
+        assert in_form == any_form
+
+    def test_different_constraints_not_equal(self):
+        # Genuinely different constraints must not normalize identically
+        assert _normalize_sql("semester IN ('Odd','Even','Summer')") != _normalize_sql(
+            "students_graded > 0"
+        )
+        assert _normalize_sql("role = 'USER'") != _normalize_sql("semester IN ('Odd','Even')")
 
     def test_quotes_removed(self):
-        assert _normalize_sql('"role" = \'USER\'') == "role='user'"
+        assert _normalize_sql('"role" = \'USER\'') == "role=user"
 
     def test_whitespace_removed(self):
-        assert _normalize_sql("role  =  'USER'") == "role='user'"
+        assert _normalize_sql("role  =  'USER'") == "role=user"
 
     def test_none_and_empty(self):
         assert _normalize_sql(None) == ""
