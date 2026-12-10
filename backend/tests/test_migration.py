@@ -804,3 +804,58 @@ class TestRollbackVerification:
             assert issues == [], f"Target not empty after rehearsal: {issues}"
         finally:
             tgt_engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for database URL environment variable resolution
+# ---------------------------------------------------------------------------
+
+class TestDatabaseUrlResolution:
+    """Tests for CAMPIQ_DATABASE_URL / DATABASE_URL environment variable
+    resolution and precedence in config.py."""
+
+    def _reload_settings(self, monkeypatch):
+        import backend.app.config as config_module
+        import importlib
+        importlib.reload(config_module)
+        return config_module.settings
+
+    def test_campiq_database_url_takes_precedence(self, monkeypatch):
+        monkeypatch.setenv("CAMPIQ_DATABASE_URL", "postgresql+psycopg://campiq:secret@db.example.com/campiq")
+        monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://should-not-be-used/db")
+        settings = self._reload_settings(monkeypatch)
+        assert settings.resolved_database_url == "postgresql+psycopg://campiq:secret@db.example.com/campiq"
+
+    def test_database_url_used_when_campiq_unset(self, monkeypatch):
+        monkeypatch.delenv("CAMPIQ_DATABASE_URL", raising=False)
+        monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://campiq:secret@db.example.com/campiq")
+        settings = self._reload_settings(monkeypatch)
+        assert settings.resolved_database_url == "postgresql+psycopg://campiq:secret@db.example.com/campiq"
+
+    def test_postgres_url_normalized_to_psycopg(self, monkeypatch):
+        monkeypatch.delenv("CAMPIQ_DATABASE_URL", raising=False)
+        monkeypatch.setenv("DATABASE_URL", "postgres://campiq:secret@db.example.com/campiq")
+        settings = self._reload_settings(monkeypatch)
+        assert settings.resolved_database_url == "postgresql+psycopg://campiq:secret@db.example.com/campiq"
+
+    def test_postgresql_url_normalized_to_psycopg(self, monkeypatch):
+        monkeypatch.delenv("CAMPIQ_DATABASE_URL", raising=False)
+        monkeypatch.setenv("DATABASE_URL", "postgresql://campiq:secret@db.example.com/campiq")
+        settings = self._reload_settings(monkeypatch)
+        assert settings.resolved_database_url == "postgresql+psycopg://campiq:secret@db.example.com/campiq"
+
+    def test_sqlite_fallback_when_neither_set(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("CAMPIQ_DATABASE_URL", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.setenv("CAMPIQ_DATA_DIR", str(tmp_path))
+        settings = self._reload_settings(monkeypatch)
+        assert settings.resolved_database_url == f"sqlite:///{tmp_path / 'campiq.db'}"
+
+    def test_settings_module_can_be_reimported(self, monkeypatch):
+        """Ensure no leftover state between tests by reimporting settings."""
+        monkeypatch.delenv("CAMPIQ_DATABASE_URL", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        import backend.app.config as config_module
+        import importlib
+        importlib.reload(config_module)
+        assert config_module.settings.resolved_database_url.startswith("sqlite:///")
