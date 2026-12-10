@@ -1,0 +1,4 @@
+﻿course_code,course_title,department,professor,academic_year,semester,enrollment,students_graded,agp,grade_A*,grade_A,grade_B+,grade_B,grade_C+,grade_C,grade_D+,grade_D,grade_F,source,verification_status
+SMP101,Foundations of Sample Data,Sample Department,Example Instructor One,2025-26,Odd,60,50,,5,10,12,10,6,4,2,1,0,SAMPLE FILE — fictional data for import-wizard testing,unverified
+SMP102,Applied Sample Analysis,Sample Department,Example Instructor Two,2025-26,Odd,45,35,,3,6,8,7,5,3,2,1,0,SAMPLE FILE — fictional data for import-wizard testing,unverified
+SMP201,Sample Systems Studio,Sample Department,Example Instructor Three; Example Instructor One,2025-26,Even,30,24,,1,4,5,5,4,3,1,1,0,SAMPLE FILE — fictional data for import-wizard testing,unverified

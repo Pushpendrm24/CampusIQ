@@ -1,0 +1,41 @@
+# Operating system / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.orig
+*.pre_fix_backup
+*.bak
+.idea/
+.vscode/
+
+# Local configuration
+.env
+.env.local
+.env.backup_*
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Node / frontend
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+npm-debug.log*
+
+# Local data: database, uploads, generated backups and logs are personal.
+data/campiq.db
+data/campiq.db-shm
+data/campiq.db-wal
+data/campiq.db-*
+data/uploads/
+data/backups/
+data/migration-reports/
+data/*.log
+data/campiq.pid
+
+.env.rehearsal
